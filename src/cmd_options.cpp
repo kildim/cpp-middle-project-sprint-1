@@ -64,6 +64,10 @@ void ProgramOptions::Parse(int argc, char *argv[]) {
     if (vm.count("password") != 0) {
         password_ = vm["password"].as<std::string>();
     }
+
+    if ((command_ == COMMAND_TYPE::ENCRYPT || command_ == COMMAND_TYPE::DECRYPT) && password_.empty()) {
+        throw std::runtime_error{"Option 'password' must not be empty for command '" + command + "'"};
+    }
 }
 
 }  // namespace CryptoGuard

@@ -2,7 +2,9 @@
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <iomanip>
@@ -35,6 +37,14 @@ std::string GetOpenSslError() {
 }
 
 constexpr std::size_t kBufferSize = 4096;
+constexpr std::size_t kKeySize = 32;   // AES-256 key size
+constexpr std::size_t kSaltSize = 16;  // PBKDF2 salt size
+constexpr std::size_t kIvSize = 12;    // GCM nonce size
+constexpr std::size_t kTagSize = 16;   // GCM authentication tag size
+constexpr int kPbkdf2Iterations = 100'000;
+
+// Файл начинается с магии и версии формата, затем идут соль и IV.
+constexpr std::array<unsigned char, 4> kMagic = {'C', 'G', 'v', '1'};
 
 using CipherCtxPtr = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
 using MdCtxPtr = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
@@ -48,57 +58,211 @@ void CheckStreams(const std::iostream &inStream, const std::iostream *outStream,
     }
 }
 
+template <std::size_t N>
+std::array<unsigned char, N> GenerateRandomBytes(const std::string &context) {
+    std::array<unsigned char, N> bytes{};
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+        ThrowOpenSslError(context + ": failed to generate random bytes");
+    }
+    return bytes;
+}
+
+std::array<unsigned char, kKeySize>
+DeriveKey(std::string_view password, const std::array<unsigned char, kSaltSize> &salt, const std::string &context) {
+    std::array<unsigned char, kKeySize> key{};
+    if (PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()), salt.data(),
+                          static_cast<int>(salt.size()), kPbkdf2Iterations, EVP_sha256(), static_cast<int>(key.size()),
+                          key.data()) != 1) {
+        ThrowOpenSslError(context + ": failed to derive key from password");
+    }
+    return key;
+}
+
+CipherCtxPtr CreateGcmCtx(const std::array<unsigned char, kKeySize> &key, const std::array<unsigned char, kIvSize> &iv,
+                          bool encrypt, const std::string &context) {
+    CipherCtxPtr ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
+    if (!ctx) {
+        ThrowOpenSslError(context + ": failed to create cipher context");
+    }
+
+    if (EVP_CipherInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr, encrypt ? 1 : 0) != 1) {
+        ThrowOpenSslError(context + ": failed to initialize cipher");
+    }
+    if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kIvSize), nullptr) != 1) {
+        ThrowOpenSslError(context + ": failed to set GCM IV length");
+    }
+    if (EVP_CipherInit_ex(ctx.get(), nullptr, nullptr, key.data(), iv.data(), encrypt ? 1 : 0) != 1) {
+        ThrowOpenSslError(context + ": failed to set cipher key and IV");
+    }
+    return ctx;
+}
+
+void WriteHeader(std::iostream &outStream, const std::array<unsigned char, kSaltSize> &salt,
+                 const std::array<unsigned char, kIvSize> &iv, const std::string &context) {
+    outStream.write(reinterpret_cast<const char *>(kMagic.data()), static_cast<std::streamsize>(kMagic.size()));
+    outStream.write(reinterpret_cast<const char *>(salt.data()), static_cast<std::streamsize>(salt.size()));
+    outStream.write(reinterpret_cast<const char *>(iv.data()), static_cast<std::streamsize>(iv.size()));
+    if (!outStream.good()) {
+        throw std::runtime_error{context + ": failed to write file header"};
+    }
+}
+
+struct FileHeader {
+    std::array<unsigned char, kSaltSize> salt{};
+    std::array<unsigned char, kIvSize> iv{};
+};
+
+FileHeader ReadHeader(std::iostream &inStream, const std::string &context) {
+    std::array<unsigned char, kMagic.size()> magic{};
+    inStream.read(reinterpret_cast<char *>(magic.data()), static_cast<std::streamsize>(magic.size()));
+    if (inStream.gcount() != static_cast<std::streamsize>(magic.size()) || magic != kMagic) {
+        throw std::runtime_error{context + ": input is not a valid CryptoGuard file"};
+    }
+
+    FileHeader header;
+    inStream.read(reinterpret_cast<char *>(header.salt.data()), static_cast<std::streamsize>(header.salt.size()));
+    inStream.read(reinterpret_cast<char *>(header.iv.data()), static_cast<std::streamsize>(header.iv.size()));
+    if (!inStream.good()) {
+        throw std::runtime_error{context + ": file header is truncated"};
+    }
+    return header;
+}
+
 }  // namespace
 
 class CryptoGuardCtx::PImpl {
 public:
-    struct AesCipherParams {
-        static const size_t KEY_SIZE = 32;             // AES-256 key size
-        static const size_t IV_SIZE = 16;              // AES block size (IV length)
-        const EVP_CIPHER *cipher = EVP_aes_256_cbc();  // Cipher algorithm
-
-        int encrypt = 0;                            // 1 for encryption, 0 for decryption
-        std::array<unsigned char, KEY_SIZE> key{};  // Encryption key
-        std::array<unsigned char, IV_SIZE> iv{};    // Initialization vector
-    };
-
-    PImpl() { OpenSSL_add_all_algorithms(); }
-    ~PImpl() { EVP_cleanup(); }
-
-    static AesCipherParams CreateChiperParamsFromPassword(std::string_view password);
-
     void EncryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password);
 
     void DecryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password);
 
     std::string CalculateChecksum(std::iostream &inStream);
-
-private:
-    void CryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password, bool encrypt);
 };
 
-CryptoGuardCtx::PImpl::AesCipherParams
-CryptoGuardCtx::PImpl::CreateChiperParamsFromPassword(std::string_view password) {
-    AesCipherParams params;
-    constexpr std::array<unsigned char, 8> salt = {'1', '2', '3', '4', '5', '6', '7', '8'};
+void CryptoGuardCtx::PImpl::EncryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password) {
+    const std::string context = "Encryption failed";
 
-    const int result = EVP_BytesToKey(params.cipher, EVP_sha256(), salt.data(),
-                                      reinterpret_cast<const unsigned char *>(password.data()),
-                                      static_cast<int>(password.size()), 1, params.key.data(), params.iv.data());
-
-    if (result == 0) {
-        ThrowOpenSslError("Failed to create a key from password");
+    CheckStreams(inStream, &outStream, context);
+    if (password.empty()) {
+        throw std::runtime_error{context + ": password must not be empty"};
     }
 
-    return params;
-}
+    const auto salt = GenerateRandomBytes<kSaltSize>(context);
+    const auto iv = GenerateRandomBytes<kIvSize>(context);
+    const auto key = DeriveKey(password, salt, context);
+    auto ctx = CreateGcmCtx(key, iv, true, context);
 
-void CryptoGuardCtx::PImpl::EncryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password) {
-    CryptFile(inStream, outStream, password, true);
+    WriteHeader(outStream, salt, iv, context);
+
+    std::vector<unsigned char> inBuf(kBufferSize);
+    std::vector<unsigned char> outBuf(kBufferSize + EVP_MAX_BLOCK_LENGTH);
+    int outLen = 0;
+
+    while (inStream.good()) {
+        inStream.read(reinterpret_cast<char *>(inBuf.data()), static_cast<std::streamsize>(inBuf.size()));
+        const std::streamsize bytesRead = inStream.gcount();
+        if (bytesRead <= 0) {
+            break;
+        }
+
+        if (EVP_CipherUpdate(ctx.get(), outBuf.data(), &outLen, inBuf.data(), static_cast<int>(bytesRead)) != 1) {
+            ThrowOpenSslError(context + ": failed to process data");
+        }
+
+        outStream.write(reinterpret_cast<const char *>(outBuf.data()), outLen);
+        if (!outStream.good()) {
+            throw std::runtime_error{context + ": failed to write to output stream"};
+        }
+    }
+
+    if (!inStream.eof()) {
+        throw std::runtime_error{context + ": failed to read from input stream"};
+    }
+
+    if (EVP_CipherFinal_ex(ctx.get(), outBuf.data(), &outLen) != 1) {
+        ThrowOpenSslError(context + ": failed to finalize cipher");
+    }
+    if (outLen > 0) {
+        outStream.write(reinterpret_cast<const char *>(outBuf.data()), outLen);
+        if (!outStream.good()) {
+            throw std::runtime_error{context + ": failed to write final block to output stream"};
+        }
+    }
+
+    std::array<unsigned char, kTagSize> tag{};
+    if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, static_cast<int>(tag.size()), tag.data()) != 1) {
+        ThrowOpenSslError(context + ": failed to obtain authentication tag");
+    }
+
+    outStream.write(reinterpret_cast<const char *>(tag.data()), static_cast<std::streamsize>(tag.size()));
+    if (!outStream.good()) {
+        throw std::runtime_error{context + ": failed to write authentication tag"};
+    }
 }
 
 void CryptoGuardCtx::PImpl::DecryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password) {
-    CryptFile(inStream, outStream, password, false);
+    const std::string context = "Decryption failed";
+
+    CheckStreams(inStream, &outStream, context);
+    if (password.empty()) {
+        throw std::runtime_error{context + ": password must not be empty"};
+    }
+
+    const auto header = ReadHeader(inStream, context);
+    const auto key = DeriveKey(password, header.salt, context);
+    auto ctx = CreateGcmCtx(key, header.iv, false, context);
+
+    std::vector<unsigned char> inBuf(kBufferSize);
+    std::vector<unsigned char> outBuf(kBufferSize + EVP_MAX_BLOCK_LENGTH);
+    // Последние kTagSize байт входного потока — это тег аутентификации.
+    std::vector<unsigned char> pending;
+    pending.reserve(kBufferSize + kTagSize);
+    // Открытый текст накапливаем в памяти и отдаём в поток только после проверки тега,
+    // чтобы при неверном пароле не записать в выход частичный «мусор».
+    std::string plaintext;
+    int outLen = 0;
+
+    while (inStream.good()) {
+        inStream.read(reinterpret_cast<char *>(inBuf.data()), static_cast<std::streamsize>(inBuf.size()));
+        const std::streamsize bytesRead = inStream.gcount();
+        if (bytesRead <= 0) {
+            break;
+        }
+
+        pending.insert(pending.end(), inBuf.begin(), inBuf.begin() + bytesRead);
+        if (pending.size() > kTagSize) {
+            const auto processLen = pending.size() - kTagSize;
+            if (EVP_CipherUpdate(ctx.get(), outBuf.data(), &outLen, pending.data(), static_cast<int>(processLen)) !=
+                1) {
+                ThrowOpenSslError(context + ": failed to process data");
+            }
+            plaintext.append(reinterpret_cast<const char *>(outBuf.data()), static_cast<std::size_t>(outLen));
+            pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(processLen));
+        }
+    }
+
+    if (!inStream.eof()) {
+        throw std::runtime_error{context + ": failed to read from input stream"};
+    }
+    if (pending.size() != kTagSize) {
+        throw std::runtime_error{context + ": input file is truncated"};
+    }
+
+    std::array<unsigned char, kTagSize> tag{};
+    std::copy(pending.begin(), pending.end(), tag.begin());
+    if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, static_cast<int>(tag.size()), tag.data()) != 1) {
+        ThrowOpenSslError(context + ": failed to set authentication tag");
+    }
+
+    if (EVP_CipherFinal_ex(ctx.get(), outBuf.data(), &outLen) != 1) {
+        throw std::runtime_error{context + ": authentication failed (wrong password or corrupted data)"};
+    }
+    plaintext.append(reinterpret_cast<const char *>(outBuf.data()), static_cast<std::size_t>(outLen));
+
+    outStream.write(plaintext.data(), static_cast<std::streamsize>(plaintext.size()));
+    if (!outStream.good()) {
+        throw std::runtime_error{context + ": failed to write to output stream"};
+    }
 }
 
 std::string CryptoGuardCtx::PImpl::CalculateChecksum(std::iostream &inStream) {
@@ -144,60 +308,6 @@ std::string CryptoGuardCtx::PImpl::CalculateChecksum(std::iostream &inStream) {
         result << std::setw(2) << static_cast<unsigned int>(digest[i]);
     }
     return result.str();
-}
-
-void CryptoGuardCtx::PImpl::CryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password,
-                                      bool encrypt) {
-    const std::string context = encrypt ? "Encryption failed" : "Decryption failed";
-
-    CheckStreams(inStream, &outStream, context);
-
-    auto params = CreateChiperParamsFromPassword(password);
-    params.encrypt = encrypt ? 1 : 0;
-
-    CipherCtxPtr ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
-    if (!ctx) {
-        ThrowOpenSslError(context + ": failed to create cipher context");
-    }
-
-    if (EVP_CipherInit_ex(ctx.get(), params.cipher, nullptr, params.key.data(), params.iv.data(), params.encrypt) !=
-        1) {
-        ThrowOpenSslError(context + ": failed to initialize cipher");
-    }
-
-    std::vector<unsigned char> inBuf(kBufferSize);
-    std::vector<unsigned char> outBuf(kBufferSize + EVP_MAX_BLOCK_LENGTH);
-    int outLen = 0;
-
-    while (inStream.good()) {
-        inStream.read(reinterpret_cast<char *>(inBuf.data()), static_cast<std::streamsize>(inBuf.size()));
-        const std::streamsize bytesRead = inStream.gcount();
-        if (bytesRead <= 0) {
-            break;
-        }
-
-        if (EVP_CipherUpdate(ctx.get(), outBuf.data(), &outLen, inBuf.data(), static_cast<int>(bytesRead)) != 1) {
-            ThrowOpenSslError(context + ": failed to process data");
-        }
-
-        outStream.write(reinterpret_cast<const char *>(outBuf.data()), outLen);
-        if (!outStream.good()) {
-            throw std::runtime_error{context + ": failed to write to output stream"};
-        }
-    }
-
-    if (!inStream.eof()) {
-        throw std::runtime_error{context + ": failed to read from input stream"};
-    }
-
-    if (EVP_CipherFinal_ex(ctx.get(), outBuf.data(), &outLen) != 1) {
-        ThrowOpenSslError(context + ": failed to finalize cipher");
-    }
-
-    outStream.write(reinterpret_cast<const char *>(outBuf.data()), outLen);
-    if (!outStream.good()) {
-        throw std::runtime_error{context + ": failed to write final block to output stream"};
-    }
 }
 
 CryptoGuardCtx::CryptoGuardCtx() : pImpl_(std::make_unique<PImpl>()) {}

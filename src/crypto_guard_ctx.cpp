@@ -66,7 +66,7 @@ public:
 
     void EncryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password);
 
-    void DecryptFile(std::iostream & /*inStream*/, std::iostream & /*outStream*/, std::string_view /*password*/) {}
+    void DecryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password);
 
     std::string CalculateChecksum(std::iostream & /*inStream*/) { return {}; }
 
@@ -92,6 +92,10 @@ CryptoGuardCtx::PImpl::CreateChiperParamsFromPassword(std::string_view password)
 
 void CryptoGuardCtx::PImpl::EncryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password) {
     CryptFile(inStream, outStream, password, true);
+}
+
+void CryptoGuardCtx::PImpl::DecryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password) {
+    CryptFile(inStream, outStream, password, false);
 }
 
 void CryptoGuardCtx::PImpl::CryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password,

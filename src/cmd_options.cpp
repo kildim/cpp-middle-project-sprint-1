@@ -29,6 +29,7 @@ void ProgramOptions::Parse(int argc, char *argv[]) {
 
     // При запросе справки достаточно вывести опции и не требовать остальные аргументы.
     if (vm.count("help") != 0) {
+        helpRequested_ = true;
         std::cout << desc_ << std::endl;
         return;
     }

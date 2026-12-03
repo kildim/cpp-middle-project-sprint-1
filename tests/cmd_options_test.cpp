@@ -94,6 +94,8 @@ TEST(ProgramOptions, HelpPrintsOptionsAndDoesNotThrow) {
 
     std::cout.rdbuf(oldBuffer);
 
+    EXPECT_TRUE(options.IsHelpRequested());
+
     const std::string output = captured.str();
     EXPECT_NE(output.find("--command"), std::string::npos);
     EXPECT_NE(output.find("--input"), std::string::npos);

@@ -5,7 +5,9 @@
 
 #include <array>
 #include <cstddef>
+#include <iomanip>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,6 +37,7 @@ std::string GetOpenSslError() {
 constexpr std::size_t kBufferSize = 4096;
 
 using CipherCtxPtr = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
+using MdCtxPtr = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
 
 void CheckStreams(const std::iostream &inStream, const std::iostream *outStream, const std::string &context) {
     if (!inStream.good()) {
@@ -68,7 +71,7 @@ public:
 
     void DecryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password);
 
-    std::string CalculateChecksum(std::iostream & /*inStream*/) { return {}; }
+    std::string CalculateChecksum(std::iostream &inStream);
 
 private:
     void CryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password, bool encrypt);
@@ -96,6 +99,51 @@ void CryptoGuardCtx::PImpl::EncryptFile(std::iostream &inStream, std::iostream &
 
 void CryptoGuardCtx::PImpl::DecryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password) {
     CryptFile(inStream, outStream, password, false);
+}
+
+std::string CryptoGuardCtx::PImpl::CalculateChecksum(std::iostream &inStream) {
+    const std::string context = "Checksum calculation failed";
+
+    CheckStreams(inStream, nullptr, context);
+
+    MdCtxPtr ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!ctx) {
+        ThrowOpenSslError(context + ": failed to create digest context");
+    }
+
+    if (EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
+        ThrowOpenSslError(context + ": failed to initialize SHA-256");
+    }
+
+    std::vector<unsigned char> buffer(kBufferSize);
+    while (inStream.good()) {
+        inStream.read(reinterpret_cast<char *>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize bytesRead = inStream.gcount();
+        if (bytesRead <= 0) {
+            break;
+        }
+
+        if (EVP_DigestUpdate(ctx.get(), buffer.data(), static_cast<std::size_t>(bytesRead)) != 1) {
+            ThrowOpenSslError(context + ": failed to update digest");
+        }
+    }
+
+    if (!inStream.eof()) {
+        throw std::runtime_error{context + ": failed to read from input stream"};
+    }
+
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int digestLength = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &digestLength) != 1) {
+        ThrowOpenSslError(context + ": failed to finalize digest");
+    }
+
+    std::ostringstream result;
+    result << std::hex << std::setfill('0');
+    for (unsigned int i = 0; i < digestLength; ++i) {
+        result << std::setw(2) << static_cast<unsigned int>(digest[i]);
+    }
+    return result.str();
 }
 
 void CryptoGuardCtx::PImpl::CryptFile(std::iostream &inStream, std::iostream &outStream, std::string_view password,

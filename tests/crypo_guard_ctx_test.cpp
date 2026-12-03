@@ -90,3 +90,42 @@ TEST(CryptoGuardCtx, DecryptWithBadInputStreamThrows) {
 
     ASSERT_THROW(ctx.DecryptFile(encrypted, decrypted, "secret"), std::runtime_error);
 }
+
+TEST(CryptoGuardCtx, ChecksumOfEmptyString) {
+    CryptoGuard::CryptoGuardCtx ctx;
+    std::stringstream input;
+
+    EXPECT_EQ(ctx.CalculateChecksum(input), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
+TEST(CryptoGuardCtx, ChecksumOfHelloWorld) {
+    CryptoGuard::CryptoGuardCtx ctx;
+    std::stringstream input{"hello world"};
+
+    EXPECT_EQ(ctx.CalculateChecksum(input), "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9");
+}
+
+TEST(CryptoGuardCtx, ChecksumMatchesAfterEncryptDecryptRoundTrip) {
+    CryptoGuard::CryptoGuardCtx ctx;
+    const std::string original = "some important data";
+
+    std::stringstream plain{original};
+    const std::string checksumBefore = ctx.CalculateChecksum(plain);
+
+    std::stringstream plainForEncryption{original};
+    std::stringstream encrypted;
+    ctx.EncryptFile(plainForEncryption, encrypted, "secret");
+
+    std::stringstream decrypted;
+    ctx.DecryptFile(encrypted, decrypted, "secret");
+
+    EXPECT_EQ(ctx.CalculateChecksum(decrypted), checksumBefore);
+}
+
+TEST(CryptoGuardCtx, ChecksumWithBadInputStreamThrows) {
+    CryptoGuard::CryptoGuardCtx ctx;
+    std::stringstream input;
+    input.setstate(std::ios::badbit);
+
+    ASSERT_THROW(ctx.CalculateChecksum(input), std::runtime_error);
+}
